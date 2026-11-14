@@ -27,6 +27,7 @@ from urllib.request import urlopen
 import uvicorn
 
 from app.main import app
+from app.deck_controller import DeckControllerBridge
 from app.launch_profile import build_start_url, parse_launch_profile
 
 HOST = "127.0.0.1"
@@ -67,6 +68,11 @@ def main() -> None:
     if not _wait_until_up():
         raise SystemExit("backend did not start in time")
 
+    controller = None
+    if profile == "steam-deck-iss":
+        controller = DeckControllerBridge(f"{URL}/api/deck-controller")
+        controller.start()
+
     webview.create_window(
         "Cascade SDR",
         build_start_url(URL, profile),
@@ -81,7 +87,11 @@ def main() -> None:
     # across sessions (same idea as a browser profile).
     storage = Path.home() / ".cascade-sdr" / "webview"
     storage.mkdir(parents=True, exist_ok=True)
-    webview.start(private_mode=False, storage_path=str(storage))
+    try:
+        webview.start(private_mode=False, storage_path=str(storage))
+    finally:
+        if controller is not None:
+            controller.stop()
 
 
 if __name__ == "__main__":

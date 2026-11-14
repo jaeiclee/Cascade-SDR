@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0d1117;
   --panel: #161b22;
   --border: #30363d;
@@ -868,7 +869,24 @@ details.vfo-box[open] > summary::before { content: "▾ "; }
 .session-actions a { color: var(--accent); padding: 0.35rem; }
 .session-image { display: block; width: min(100%, 480px); max-height: 300px; object-fit: contain; background: #000; }
 
+.deck-keyboard-help { display: none; }
 body.steam-deck { --sidebar-w: 320px; }
+body.steam-deck :focus-visible { outline: 3px solid #ffd866; outline-offset: 3px; }
+body.steam-deck select {
+  color-scheme: dark;
+  color: #f0f6fc;
+  background-color: var(--panel);
+}
+body.steam-deck option { color: #f0f6fc; background-color: var(--panel); }
+body.steam-deck option:checked { color: #fff; background-color: #1f3a5f; }
+body.steam-deck .deck-keyboard-help {
+  display: block;
+  margin: -0.45rem 0 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+body.steam-deck #deck-controller-status { display: block; margin-top: 0.25rem; color: #ffd866; }
 body.steam-deck button { min-height: 44px; font-size: 0.95rem; }
 body.steam-deck .mode-row { gap: 0.45rem; }
 body.steam-deck .modes button { min-height: 48px; padding: 0.6rem; }
@@ -891,3 +909,24 @@ body.steam-deck .session-actions button,
 body.steam-deck .session-actions a,
 body.steam-deck #capture-review,
 body.steam-deck #replay-latest { min-height: 48px; display: inline-flex; align-items: center; }
+
+.deck-input-dialog {
+  width: min(92vw, 520px);
+  max-width: 92vw;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 16px 50px #000a;
+}
+.deck-input-dialog::backdrop { background: #000b; }
+.deck-input-panel { display: grid; gap: 0.8rem; padding: 1rem; }
+.deck-input-panel h2 { margin: 0; font-size: 1.15rem; }
+.deck-input-value { display: block; min-height: 2.7rem; padding: 0.4rem 0.65rem; border-radius: 7px; background: var(--bg); font-size: 1.5rem; font-variant-numeric: tabular-nums; text-align: right; }
+.deck-input-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.5rem; }
+.deck-input-grid button, .deck-input-actions button { min-height: 54px; font-size: 1.15rem; }
+.deck-input-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+.deck-input-dialog :focus-visible { outline: 3px solid #ffd866; outline-offset: 2px; }
+.deck-input-dialog.deck-select-list .deck-input-grid { grid-template-columns: 1fr; max-height: 55vh; overflow: auto; }
+.deck-input-dialog.deck-select-list .deck-input-value { display: none; }

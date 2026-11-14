@@ -395,6 +395,9 @@ const PTY = [
 // --- connection + status -------------------------------------------------
 sock.onJson((msg) => {
   switch (msg.type) {
+    case "deck_controller":
+      handleNativeDeckController(msg);
+      break;
     case "_open":
       dot.classList.add("ok");
       connText.textContent = "connected";
@@ -2669,6 +2672,26 @@ renderReceptionPresets();
 
 const gamepadButtons = new Map<number, boolean[]>();
 let gamepadTuneAt = 0;
+let deckOverlay: HTMLDialogElement | null = null;
+let deckOverlayValues: HTMLButtonElement[] = [];
+let deckOverlayFocus = 0;
+let deckNumberTarget: HTMLInputElement | null = null;
+let deckNumberDraft = "";
+let deckNumberOriginal = "";
+let deckSelectTarget: HTMLSelectElement | null = null;
+let gamepadNavAt = 0;
+let deckNativeConnected = false;
+let deckNativeDirections = new Set<string>();
+const deckFocusDirections = new Map<string, { x: number; y: number }>([
+  ["ArrowUp", { x: 0, y: -1 }],
+  ["ArrowDown", { x: 0, y: 1 }],
+  ["ArrowLeft", { x: -1, y: 0 }],
+  ["ArrowRight", { x: 1, y: 0 }],
+  ["KeyW", { x: 0, y: -1 }],
+  ["KeyS", { x: 0, y: 1 }],
+  ["KeyA", { x: -1, y: 0 }],
+  ["KeyD", { x: 1, y: 0 }],
+]);
 function handleDeckShortcut(code: string): void {
   if (code === "ArrowLeft" || code === "ArrowRight") {
     if (currentMode !== "sstv" || captureDraft) return;
@@ -2679,30 +2702,317 @@ function handleDeckShortcut(code: string): void {
   else if (code === "KeyX") captureReviewButton.click();
   else if (code === "KeyY") replayLatestButton.click();
 }
+function handleDeckBack(): void {
+  if (deckOverlay?.open) { closeDeckOverlay(); return; }
+  const openDetails = document.querySelectorAll<HTMLDetailsElement>("details[open]");
+  const lastDetails = openDetails[openDetails.length - 1];
+  const summary = lastDetails?.querySelector("summary");
+  if (lastDetails && summary) { lastDetails.open = false; summary.focus(); }
+  else if (appEl.classList.contains("nav-open")) closeNav();
+  else if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
+}
+function handleDeckButton(button: number): void {
+  if (button === 0) {
+    if (deckOverlay?.open) deckOverlayValues[deckOverlayFocus]?.click();
+    else if (document.activeElement instanceof HTMLInputElement && document.activeElement.type === "number") openDeckNumberPad(document.activeElement);
+    else if (document.activeElement instanceof HTMLSelectElement) openDeckSelect(document.activeElement);
+    else if (document.activeElement instanceof HTMLElement) document.activeElement.click();
+  } else if (button === 1) handleDeckBack();
+  else if (button === 2) handleDeckShortcut("KeyX");
+  else if (button === 3) handleDeckShortcut("KeyY");
+}
+function handleNativeDeckController(message: { connected?: boolean; button?: number; directions?: string[] }): void {
+  const connected = typeof message.connected === "boolean"
+    ? message.connected
+    : typeof message.button === "number" || Array.isArray(message.directions)
+      ? true
+      : deckNativeConnected;
+  if (connected !== deckNativeConnected) {
+    deckNativeConnected = connected;
+    const status = document.getElementById("deck-controller-status");
+    if (status) status.textContent = deckNativeConnected ? "Controller connected" : "Controller disconnected";
+  }
+  if (typeof message.button === "number") handleDeckButton(message.button);
+  if (Array.isArray(message.directions)) deckNativeDirections = new Set(message.directions);
+}
+function ensureDeckOverlay(): HTMLDialogElement {
+  if (deckOverlay) return deckOverlay;
+  const dialog = document.createElement("dialog");
+  dialog.className = "deck-input-dialog";
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "deck-input-title");
+  dialog.innerHTML = '<div class="deck-input-panel"><h2 id="deck-input-title"></h2><output class="deck-input-value"></output><div class="deck-input-grid"></div><div class="deck-input-actions"></div></div>';
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeDeckOverlay(); });
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDeckOverlay(); });
+  document.body.append(dialog);
+  deckOverlay = dialog;
+  return dialog;
+}
+function closeDeckOverlay(): void {
+  if (deckOverlay?.open) deckOverlay.close();
+  deckOverlayValues = [];
+  deckNumberTarget = null;
+  deckSelectTarget = null;
+}
+function showDeckOverlay(title: string, labels: string[], activate: (label: string) => void, initial = 0): void {
+  const dialog = ensureDeckOverlay();
+  dialog.querySelector("h2")!.textContent = title;
+  const grid = dialog.querySelector<HTMLElement>(".deck-input-grid")!;
+  const actions = dialog.querySelector<HTMLElement>(".deck-input-actions")!;
+  grid.replaceChildren();
+  actions.replaceChildren();
+  deckOverlayValues = [];
+  labels.forEach((label) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => activate(label));
+    grid.append(button);
+    deckOverlayValues.push(button);
+  });
+  deckOverlayFocus = Math.max(0, Math.min(initial, deckOverlayValues.length - 1));
+  if (!dialog.open) dialog.showModal();
+  deckOverlayValues[deckOverlayFocus]?.focus();
+}
+function updateDeckNumberDisplay(): void {
+  const output = deckOverlay?.querySelector<HTMLOutputElement>(".deck-input-value");
+  if (output) output.value = deckNumberDraft || "0";
+}
+function openDeckNumberPad(input: HTMLInputElement): void {
+  ensureDeckOverlay().classList.remove("deck-select-list");
+  deckNumberTarget = input;
+  deckNumberOriginal = input.value;
+  deckNumberDraft = input.value;
+  const numeric = ["7", "8", "9", "4", "5", "6", "1", "2", "3", "−", "0", ".", "Clear", "⌫"];
+  showDeckOverlay(input.labels?.[0]?.textContent?.trim() || input.title || "Enter a number", numeric, (key) => {
+    if (!deckNumberTarget) return;
+    if (key === "Clear") deckNumberDraft = "";
+    else if (key === "⌫") deckNumberDraft = deckNumberDraft.slice(0, -1);
+    else if (key === ".") { if (!deckNumberDraft.includes(".")) deckNumberDraft += deckNumberDraft ? "." : "0."; }
+    else if (key === "−") { deckNumberDraft = deckNumberDraft.startsWith("-") ? deckNumberDraft.slice(1) : `-${deckNumberDraft}`; }
+    else if (/^\d$/.test(key)) deckNumberDraft += key;
+    updateDeckNumberDisplay();
+  });
+  const actions = deckOverlay!.querySelector<HTMLElement>(".deck-input-actions")!;
+  const addAction = (label: string, fn: () => void) => { const button = document.createElement("button"); button.type = "button"; button.textContent = label; button.addEventListener("click", fn); actions.append(button); };
+  addAction("Cancel", () => { if (deckNumberTarget) deckNumberTarget.value = deckNumberOriginal; closeDeckOverlay(); input.focus(); });
+  addAction("Done", () => {
+    if (!deckNumberTarget) return;
+    const target = deckNumberTarget;
+    const value = Number(deckNumberDraft);
+    if (!Number.isFinite(value) || deckNumberDraft === "") return;
+    const min = target.min === "" ? -Infinity : Number(target.min);
+    const max = target.max === "" ? Infinity : Number(target.max);
+    target.value = String(Math.min(max, Math.max(min, value)));
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    closeDeckOverlay();
+    target.focus();
+  });
+  updateDeckNumberDisplay();
+  deckOverlayValues.push(...Array.from(actions.querySelectorAll("button")));
+}
+function openDeckSelect(select: HTMLSelectElement): void {
+  ensureDeckOverlay().classList.add("deck-select-list");
+  deckSelectTarget = select;
+  const options = Array.from(select.options).filter((option) => !option.disabled);
+  showDeckOverlay(select.labels?.[0]?.textContent?.trim() || "Choose an option", options.map((option) => option.textContent || option.value), (label) => {
+    if (!deckSelectTarget) return;
+    const option = options.find((candidate) => (candidate.textContent || candidate.value) === label);
+    if (option) {
+      deckSelectTarget.value = option.value;
+      deckSelectTarget.dispatchEvent(new Event("input", { bubbles: true }));
+      deckSelectTarget.dispatchEvent(new Event("change", { bubbles: true }));
+      const target = deckSelectTarget;
+      closeDeckOverlay();
+      target.focus();
+    }
+  }, Math.max(0, options.findIndex((option) => option.value === select.value)));
+}
+function moveDeckOverlay(dx: number, dy: number): void {
+  const dialog = deckOverlay;
+  if (!dialog?.open || !deckOverlayValues.length) return;
+  const cols = deckNumberTarget ? 3 : 1;
+  let next = deckOverlayFocus;
+  if (dx) next += dx;
+  if (dy) next += dy * cols;
+  next = Math.max(0, Math.min(deckOverlayValues.length - 1, next));
+  if (next !== deckOverlayFocus) { deckOverlayFocus = next; deckOverlayValues[next].focus(); }
+}
+function deckCandidates(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])')).filter((element) => {
+    if (element.closest("dialog") && !element.closest("dialog")!.matches(":modal")) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+  });
+}
+function moveDeckFocus(dx: number, dy: number): void {
+  const candidates = deckCandidates();
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (active instanceof HTMLInputElement && active.type === "range") {
+    const direction = dx || dy;
+    if (direction) { active.value = String(Number(active.value) + direction * Number(active.step || 1)); active.dispatchEvent(new Event("input", { bubbles: true })); active.dispatchEvent(new Event("change", { bubbles: true })); }
+    return;
+  }
+  let next = active && candidates.includes(active) ? null : candidates[0] ?? null;
+  if (active && candidates.includes(active)) {
+    const origin = active.getBoundingClientRect();
+    const ox = origin.left + origin.width / 2, oy = origin.top + origin.height / 2;
+    let scoreBest = Infinity;
+    for (const candidate of candidates) {
+      if (candidate === active) continue;
+      const rect = candidate.getBoundingClientRect();
+      const x = rect.left + rect.width / 2 - ox, y = rect.top + rect.height / 2 - oy;
+      const primary = x * dx + y * dy;
+      if (primary <= 0) continue;
+      const score = primary + Math.abs(x * dy - y * dx) * 1.5;
+      if (score < scoreBest) { scoreBest = score; next = candidate; }
+    }
+  }
+  next?.focus();
+}
 document.addEventListener("keydown", (event) => {
+  if (launchProfile.kind === "steam-deck-iss") {
+    if (event.repeat) return;
+    if (deckOverlay?.open && (event.code === "Escape" || event.code === "KeyE")) { event.preventDefault(); closeDeckOverlay(); return; }
+    const target = event.target;
+    if (target instanceof HTMLSelectElement) {
+      if (event.code === "Space" || event.code === "Enter") {
+        event.preventDefault();
+        openDeckSelect(target);
+      } else if (event.code === "KeyE" || event.code === "Escape") {
+        target.blur();
+        event.preventDefault();
+      }
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.type === "number" && (event.code === "Space" || event.code === "Enter")) {
+      event.preventDefault();
+      openDeckNumberPad(target);
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.type === "number" && ["KeyE", "KeyR", "KeyF"].includes(event.code)) {
+      event.preventDefault();
+      return;
+    }
+    if (
+      target instanceof HTMLTextAreaElement
+      || target instanceof HTMLElement && target.isContentEditable
+      || target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset"].includes(target.type)
+    ) return;
+
+    if (event.code === "KeyR") {
+      event.preventDefault();
+      captureReviewButton.click();
+      return;
+    }
+    if (event.code === "KeyF") {
+      event.preventDefault();
+      replayLatestButton.click();
+      return;
+    }
+    if (event.code === "KeyE" || event.code === "Escape") {
+      const openDetails = document.querySelectorAll<HTMLDetailsElement>("details[open]");
+      const lastDetails = openDetails[openDetails.length - 1];
+      const summary = lastDetails?.querySelector("summary");
+      if (lastDetails && summary) {
+        lastDetails.open = false;
+        summary.focus();
+        event.preventDefault();
+      } else if (appEl.classList.contains("nav-open")) {
+        closeNav();
+        event.preventDefault();
+      } else if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+        document.activeElement.blur();
+        event.preventDefault();
+      }
+      return;
+    }
+
+    const direction = deckFocusDirections.get(event.code);
+    if (!direction) return;
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>(
+      'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])',
+    )).filter((element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+    });
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let next = active && candidates.includes(active) ? null : candidates[0] ?? null;
+    if (active && candidates.includes(active)) {
+      const origin = active.getBoundingClientRect();
+      const originX = origin.left + origin.width / 2;
+      const originY = origin.top + origin.height / 2;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const candidate of candidates) {
+        if (candidate === active) continue;
+        const rect = candidate.getBoundingClientRect();
+        const dx = rect.left + rect.width / 2 - originX;
+        const dy = rect.top + rect.height / 2 - originY;
+        const primary = dx * direction.x + dy * direction.y;
+        if (primary <= 0) continue;
+        const cross = Math.abs(dx * direction.y - dy * direction.x);
+        const score = primary + cross * 1.5;
+        if (score < bestScore) {
+          bestScore = score;
+          next = candidate;
+        }
+      }
+    }
+    if (next) {
+      event.preventDefault();
+      next.focus();
+    }
+    return;
+  }
+
   if (event.repeat || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
   if (["ArrowLeft", "ArrowRight", "KeyA", "KeyX", "KeyY"].includes(event.code)) {
     event.preventDefault();
     handleDeckShortcut(event.code);
   }
 });
-window.addEventListener("gamepadconnected", () => { captureReviewStatus.textContent = "Controller connected. D-pad tunes, A toggles decode, X captures, Y replays."; });
+window.addEventListener("gamepadconnected", () => {
+  captureReviewStatus.textContent = "Controller connected. D-pad navigates, A selects, B backs out, X captures, Y replays.";
+  const status = document.getElementById("deck-controller-status");
+  if (status && !deckNativeConnected) status.textContent = "Controller connected";
+});
+window.addEventListener("gamepaddisconnected", () => {
+  const status = document.getElementById("deck-controller-status");
+  if (status && !deckNativeConnected) status.textContent = "Controller disconnected";
+});
 function pollGamepad(): void {
   const pad = navigator.getGamepads?.().find((item) => item !== null);
-  if (pad) {
+  if (pad && !deckNativeConnected) {
     const previous = gamepadButtons.get(pad.index) || [];
     const pressed = (index: number) => Boolean(pad.buttons[index]?.pressed);
     const edge = (index: number) => pressed(index) && !previous[index];
-    if (edge(0)) handleDeckShortcut("KeyA");
-    if (edge(2)) handleDeckShortcut("KeyX");
-    if (edge(3)) handleDeckShortcut("KeyY");
     const now = performance.now();
-    const direction = pressed(14) || pad.axes[0] < -0.7 ? -1 : pressed(15) || pad.axes[0] > 0.7 ? 1 : 0;
-    if (direction && now >= gamepadTuneAt && currentMode === "sstv" && !captureDraft) {
-      handleDeckShortcut(direction < 0 ? "ArrowLeft" : "ArrowRight");
+    if (edge(0)) handleDeckButton(0);
+    if (edge(1)) handleDeckButton(1);
+    if (edge(2)) handleDeckButton(2);
+    if (edge(3)) handleDeckButton(3);
+    const dx = pressed(14) ? -1 : pressed(15) ? 1 : Math.abs(pad.axes[0] || 0) > 0.65 ? Math.sign(pad.axes[0]) : 0;
+    const dy = pressed(12) ? -1 : pressed(13) ? 1 : Math.abs(pad.axes[1] || 0) > 0.65 ? Math.sign(pad.axes[1]) : 0;
+    if ((dx || dy) && now >= gamepadNavAt) {
+      if (deckOverlay?.open) moveDeckOverlay(dx, dy);
+      else moveDeckFocus(dx, dy);
+      gamepadNavAt = now + 160;
+    }
+    const tuneDirection = pressed(14) || pad.axes[0] < -0.7 ? -1 : pressed(15) || pad.axes[0] > 0.7 ? 1 : 0;
+    if (!dx && !dy && tuneDirection && now >= gamepadTuneAt && currentMode === "sstv" && !captureDraft) {
+      handleDeckShortcut(tuneDirection < 0 ? "ArrowLeft" : "ArrowRight");
       gamepadTuneAt = now + 250;
     }
     gamepadButtons.set(pad.index, pad.buttons.map((button) => button.pressed));
+  }
+  const now = performance.now();
+  const dx = deckNativeDirections.has("left") ? -1 : deckNativeDirections.has("right") ? 1 : 0;
+  const dy = deckNativeDirections.has("up") ? -1 : deckNativeDirections.has("down") ? 1 : 0;
+  if (deckNativeConnected && (dx || dy) && now >= gamepadNavAt) {
+    if (deckOverlay?.open) moveDeckOverlay(dx, dy);
+    else moveDeckFocus(dx, dy);
+    gamepadNavAt = now + 160;
   }
   requestAnimationFrame(pollGamepad);
 }

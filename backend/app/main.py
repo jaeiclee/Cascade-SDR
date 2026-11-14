@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -87,6 +87,24 @@ async def api_status() -> dict:
 @app.get("/api/modes")
 async def api_modes() -> dict:
     return {"modes": list(MODE_REGISTRY.keys())}
+
+
+@app.post("/api/deck-controller")
+async def deck_controller_event(request: Request) -> dict:
+    payload = await request.json()
+    message: dict = {"type": "deck_controller"}
+    if isinstance(payload.get("connected"), bool):
+        message["connected"] = payload["connected"]
+    if isinstance(payload.get("button"), int) and payload["button"] in range(4):
+        message["button"] = payload["button"]
+    if isinstance(payload.get("directions"), list):
+        allowed = {"up", "down", "left", "right"}
+        message["directions"] = [
+            direction for direction in payload["directions"]
+            if isinstance(direction, str) and direction in allowed
+        ]
+    await hub.broadcast_json(message)
+    return {"ok": True}
 
 
 @app.get("/api/recordings")
