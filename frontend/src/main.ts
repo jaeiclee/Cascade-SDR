@@ -27,12 +27,18 @@ import { antennaText } from "./antenna";
 import { WavRecorder, downloadBlob } from "./recorder";
 import { AptImage } from "./aptimage";
 import { SstvImage } from "./sstvimage";
+import { addDopplerSample, createCaptureDraft, finalizeCaptureDraft } from "./capture-session.js";
+import type { CaptureDraft, CaptureMetadata, CapturePayload } from "./capture-session.js";
 import { esc } from "./html";
+import { resolveLaunchProfile, shouldAutoStartSstv } from "./launch-profile.js";
 
 // Path prefix the app is served under ("/" direct, "/sdr/" behind a proxy) —
 // runtime-derived so the same build works in both places.
 const BASE = appBase();
 const sock = new SdrSocket();
+const launchProfile = resolveLaunchProfile(location.search);
+if (launchProfile.kind === "steam-deck-iss") document.body.classList.add("steam-deck");
+let steamDeckStartRequested = false;
 const waterfall = new Waterfall(
   document.getElementById("waterfall") as HTMLCanvasElement,
 );
@@ -53,6 +59,7 @@ const wavRec = new WavRecorder(48000);
 const adsbMap = new AdsbMap();
 
 const fftView = document.getElementById("fft-view")!;
+const display = document.querySelector<HTMLElement>(".display")!;
 const mapDiv = document.getElementById("map")!;
 const adsbControls = document.getElementById("adsb-controls")!;
 const adsbStatus = document.getElementById("adsb-status")!;
@@ -174,11 +181,11 @@ const freqLabel = document.getElementById("freq-label")!;
 // place so clicking and typing always agree.
 function syncFreqField(): void {
   if (document.activeElement === freqInput) return; // don't clobber mid-edit
-  const radio = currentMode === "radio";
-  freqLabel.textContent = radio ? "Frequency (MHz)" : "Center (MHz)";
+  const tunedChannel = currentMode === "radio" || currentMode === "sstv";
+  freqLabel.textContent = tunedChannel ? "Frequency (MHz)" : "Center (MHz)";
   // Round to 10 Hz and trim trailing zeros: a pixel click maps to an exact
   // fractional frequency, which otherwise shows as "118.20640677966101".
-  const mhz = (radio ? viewTuned : viewCenter) / 1e6;
+  const mhz = (tunedChannel ? viewTuned : viewCenter) / 1e6;
   freqInput.value = (+mhz.toFixed(5)).toString();
 }
 const rateInput = document.getElementById("rate") as HTMLInputElement;
@@ -241,6 +248,12 @@ const controlBar = document.getElementById("control-bar")!;
 const cbFreq = document.getElementById("cb-freq")!;
 const cbStep = document.getElementById("cb-step")!;
 const cbDemod = document.getElementById("cb-demod")!;
+const cbDecode = document.getElementById("cb-decode")!;
+const cbSession = document.getElementById("cb-session")!;
+const captureReviewButton = document.getElementById("capture-review") as HTMLButtonElement;
+const replayLatestButton = document.getElementById("replay-latest") as HTMLButtonElement;
+const captureReviewStatus = document.getElementById("capture-review-status")!;
+const sessionReviewList = document.getElementById("session-review-list")!;
 // The contact panel floats over the map's corner, so it needs to know how much
 // room the control bar takes above the map (it wraps to more rows when narrow).
 new ResizeObserver(() => {
@@ -318,7 +331,7 @@ function updateBandInfo(): void {
   } else if (currentMode === "apt") {
     label = "NOAA APT · 137 MHz (weather sat)";
   } else if (currentMode === "sstv") {
-    label = `SSTV · ${(parseFloat(sstvFreq.value) / 1e6).toFixed(3)} MHz (slow-scan TV)`;
+    label = `SSTV · ${(viewTuned / 1e6).toFixed(3)} MHz (slow-scan TV)`;
   } else if (currentMode === "pager") {
     label = "Pager · POCSAG/FLEX";
   } else if (currentMode === "satellite") {
@@ -345,11 +358,29 @@ function updateBandInfo(): void {
   // mirror the service name onto the spectrum's noise floor (drop "Band: ")
   scope.setBandLabel(label.replace(/^Band:\s*/, ""));
   const fMHz =
-    (currentMode === "radio" || currentMode === "replay" ? viewTuned : viewCenter) / 1e6;
+    (currentMode === "radio" || currentMode === "replay" || currentMode === "sstv" ? viewTuned : viewCenter) / 1e6;
   antennaInfo.textContent = antennaText(fMHz);
 }
 
 let currentMode = "idle";
+let captureDraft: CaptureDraft | null = null;
+const captureRecoveryKey = "cascade-sdr.capture-draft.v1";
+try {
+  const saved = JSON.parse(localStorage.getItem(captureRecoveryKey) || "null");
+  if (saved?.metadata && Array.isArray(saved.doppler_samples) && typeof saved.started_at === "string") {
+    captureDraft = createCaptureDraft(saved.metadata, new Date(saved.started_at), performance.now());
+    captureDraft.doppler_samples = saved.doppler_samples;
+    captureDraft.last_sample_ms = null;
+  }
+} catch { localStorage.removeItem(captureRecoveryKey); }
+function persistCaptureDraft(): void {
+  if (captureDraft) localStorage.setItem(captureRecoveryKey, JSON.stringify(captureDraft));
+  else localStorage.removeItem(captureRecoveryKey);
+}
+let captureHasImageRows = false;
+let captureActionPending = false;
+let pendingCapturePayload: CapturePayload | null = null;
+let sstvBandwidthHz = 12_500;
 
 // RDS program-type names (EU RDS table, 0..31)
 const PTY = [
@@ -364,6 +395,9 @@ const PTY = [
 // --- connection + status -------------------------------------------------
 sock.onJson((msg) => {
   switch (msg.type) {
+    case "deck_controller":
+      handleNativeDeckController(msg);
+      break;
     case "_open":
       dot.classList.add("ok");
       connText.textContent = "connected";
@@ -386,6 +420,17 @@ sock.onJson((msg) => {
       break;
     case "status":
       currentMode = msg.mode;
+      if (launchProfile.kind === "steam-deck-iss" && !steamDeckStartRequested) {
+        steamDeckStartRequested = true;
+        if (shouldAutoStartSstv(launchProfile, msg.mode)) {
+          sstvFreq.value = String(launchProfile.frequencyHz);
+          stepSel.value = "1000";
+          applyStepAttr();
+          document
+            .querySelector<HTMLButtonElement>(`#mode-tabs button[data-mode="${launchProfile.mode}"]`)
+            ?.click();
+        }
+      }
       viewCenter = msg.center_freq;
       viewRate = msg.sample_rate;
       // HF-mode state feeds updateBandInfo, so sync it before rendering
@@ -414,6 +459,7 @@ sock.onJson((msg) => {
       tuner.setActive(msg.mode === "radio" || msg.mode === "replay" || tuner.labelTuned);
       radioControls.hidden = !(msg.mode === "radio" || msg.mode === "replay");
       replayControls.hidden = msg.mode !== "replay";
+      if (msg.mode === "replay") renderSessionReviews();
       scanControls.hidden = msg.mode !== "scan";
       scannerControls.hidden = msg.mode !== "scanner";
       adsbControls.hidden = msg.mode !== "adsb";
@@ -441,18 +487,20 @@ sock.onJson((msg) => {
       // old sidebar rules — audio controls for the listening modes, frequency
       // for free-tune modes, gain whenever the dongle is in use.
       {
-        const audio = msg.mode === "radio" || msg.mode === "replay";
+        const audioMode = msg.mode === "radio" || msg.mode === "replay";
+        const sstvLive = msg.mode === "sstv";
         controlBar.hidden = msg.mode === "idle";
-        cbFreq.hidden = !["spectrum", "radio"].includes(msg.mode);
-        cbStep.hidden = !["spectrum", "radio", "replay"].includes(msg.mode);
-        cbDemod.hidden = !audio;
-        // SSTV plays the channel too: without a squelch it hisses between
-        // transmissions. (The squelch only gates the audio, not the decoder.)
-        const monitor = audio || msg.mode === "sstv";
+        cbFreq.hidden = !["spectrum", "radio", "sstv"].includes(msg.mode);
+        cbStep.hidden = !["spectrum", "radio", "replay", "sstv"].includes(msg.mode);
+        cbDemod.hidden = !audioMode;
+        cbDecode.hidden = !audioMode;
+        cbSession.hidden = !(sstvLive || (msg.mode === "radio" && sstvDecode.checked));
+        const monitor = audioMode || sstvLive;
         cbVol.hidden = !monitor;
         cbSql.hidden = !monitor;
         cbMeter.hidden = !monitor;
       }
+      syncCaptureAction();
       showView(msg.mode);
       break;
     case "spectrum_config":
@@ -521,6 +569,10 @@ sock.onJson((msg) => {
       renderReplayList();
       break;
     case "radio_level":
+      if (captureDraft) {
+        captureDraft = addDopplerSample(captureDraft, msg.afc ?? null, performance.now());
+        persistCaptureDraft();
+      }
       if (msg.afc) {
         const hz = viewTuned + msg.afc.hz;     // the channel, in any mode
         const off = `${msg.afc.hz >= 0 ? "+" : "−"}${Math.abs(msg.afc.hz / 1000).toFixed(1)} kHz`;
@@ -611,6 +663,7 @@ sock.onJson((msg) => {
       acarsCount.textContent = `${msg.count} messages`;
       break;
     case "sstv_start":
+      if (captureDraft) captureHasImageRows = false;
       sstvImage.start(msg.mode, msg.width, msg.height);
       sstvRowCount = 0;
       sstvBy = msg.by === "sync" ? " · header missed, started from its syncs" : "";
@@ -685,21 +738,47 @@ sock.onJson((msg) => {
     case "rec_status":
       iqRecording = msg.recording;
       recIqBtn.textContent = iqRecording ? "■ Stop IQ recording" : "● Record IQ";
+      if (captureActionPending && iqRecording) {
+        captureActionPending = false;
+        captureReviewStatus.textContent = "Recording IQ and measured carrier offset. Stop & save before changing reception settings or mode.";
+      } else if (!iqRecording && captureDraft && msg.stopped) {
+        pendingCapturePayload = finalizeCaptureDraft(
+          captureDraft,
+          { name: msg.stopped, dropped: msg.dropped, lost_pct: msg.lost_pct },
+          new Date(),
+          captureHasImageRows ? sstvImage.toPng() : null,
+        );
+        pendingCapturePayload.sstv_mode = captureHasImageRows ? sstvImage.modeLabel() || null : null;
+        captureDraft = null;
+        persistCaptureDraft();
+        captureActionPending = false;
+        void savePendingCapture();
+      } else if (captureActionPending && !iqRecording && captureDraft) {
+        captureDraft = null;
+        persistCaptureDraft();
+        captureActionPending = false;
+        captureReviewStatus.textContent = msg.message || "IQ recording did not start.";
+      }
       if (msg.message) recIqStatus.textContent = msg.message;
       else if (iqRecording) recIqStatus.textContent = "● recording IQ…";
       else if (msg.stopped) {
-        // A capture that lost blocks still looks like a good file, so say it
-        // plainly: the samples either side of a gap don't join up.
         recIqStatus.textContent = msg.dropped
           ? `saved ${msg.stopped} — ⚠ lost ${msg.dropped} blocks (${msg.lost_pct}%), the writer fell behind`
           : `saved ${msg.stopped}`;
         recIqStatus.classList.toggle("err", !!msg.dropped);
       } else recIqStatus.textContent = "";
+      syncCaptureAction();
       refreshRecordings();
       break;
     case "error":
       statusLine.textContent = `⚠ ${msg.message}`;
       statusLine.classList.add("err");
+      if (captureActionPending) {
+        captureActionPending = false;
+        if (!iqRecording) captureDraft = null;
+        captureReviewStatus.textContent = `Capture failed: ${msg.message}`;
+        syncCaptureAction();
+      }
       break;
   }
 });
@@ -714,7 +793,8 @@ sock.onBinary((tag, body) => {
     aptLineCount++;
     aptStatus.textContent = `▶ decoding · ${aptLineCount} lines`;
   } else if (tag === FrameTag.SSTV) {
-    sstvImage.pushRow(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    const added = sstvImage.pushRow(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    if (captureDraft && added) captureHasImageRows = true;
     sstvRowCount++;
     const label = sstvImage.modeLabel();
     sstvStatus.textContent = `▶ ${label} · ${sstvRowCount} rows${sstvBy}`;
@@ -807,6 +887,7 @@ function showView(mode: string): void {
   // The picture modes keep a strip of waterfall above the image; the backend
   // streams it there anyway (they're radio modes underneath).
   const isPicture = isApt || isSstv;
+  display.classList.toggle("picture-mode", isPicture);
   fftView.hidden = !isFft && !isPicture;
   fftView.classList.toggle("compact", isPicture);
   mapDiv.hidden = !isMap;
@@ -1945,6 +2026,10 @@ function tuneFromField(): void {
     listenAt(hz);                    // DC-spike-free: channel off-centre
     return;
   }
+  if (currentMode === "sstv") {
+    tuneSstvAt(hz);
+    return;
+  }
   sock.send({ cmd: "tune", center_freq: hz });
   // In the Spectrum view, typing a frequency should both re-center AND listen to
   // it (the channel follows the centre), so the tuned cursor doesn't get left
@@ -2022,6 +2107,7 @@ sstvDecode.addEventListener("change", () => {
   }
   sock.send({ cmd: "config", params: { sstv: sstvDecode.checked } });
   updateSstvPanel(currentMode);
+  syncCaptureAction();
   showView(currentMode);
   persist();
 });
@@ -2062,24 +2148,37 @@ replayApt.addEventListener("change", () => {
 // so the dongle's DC spike never sits in the channel — against a weak pass it
 // would capture the FM demodulator. SSTV mode always runs at 2.4 MS/s.
 const SSTV_CENTER_OFFSET_HZ = 600e3;
-function sendSstvFreq(): void {
-  const hz = parseFloat(sstvFreq.value);
-  const bw = parseFloat(sstvFreq.selectedOptions[0]?.dataset.bw || "12500");
-  sock.send({ cmd: "tune", center_freq: hz + SSTV_CENTER_OFFSET_HZ });
-  sock.send({
-    cmd: "config",
-    params: {
-      tuned_freq: hz, bandwidth: bw,
-      volume: parseFloat(volInput.value), squelch: parseFloat(sqlInput.value),
-    },
-  });
-}
-sstvFreq.addEventListener("change", () => {
+function tuneSstvAt(hz: number): void {
+  if (!Number.isFinite(hz)) return;
+  if (Math.abs(parseFloat(sstvFreq.value) - hz) > 1) sstvFreq.value = "";
   sstvImage.clear();
   sstvRowCount = 0;
   sstvStatus.textContent = "waiting for a transmission…";
-  sendSstvFreq();
+  const center = hz + SSTV_CENTER_OFFSET_HZ;
+  sock.send({ cmd: "tune", center_freq: center });
+  sock.send({
+    cmd: "config",
+    params: {
+      tuned_freq: hz, bandwidth: sstvBandwidthHz,
+      volume: parseFloat(volInput.value), squelch: parseFloat(sqlInput.value),
+    },
+  });
+  viewCenter = center;
+  viewTuned = hz;
+  tuner.setBand(center, viewRate);
+  tuner.setTuned(hz);
+  syncFreqField();
   updateBandInfo();
+}
+function sendSstvFreq(): void {
+  const hz = parseFloat(sstvFreq.value);
+  const bw = parseFloat(sstvFreq.selectedOptions[0]?.dataset.bw || "");
+  if (!Number.isFinite(hz)) return;
+  if (Number.isFinite(bw)) sstvBandwidthHz = bw;
+  tuneSstvAt(hz);
+}
+sstvFreq.addEventListener("change", () => {
+  sendSstvFreq();
   persist();
 });
 document.getElementById("sstv-save")!.addEventListener("click", () => {
@@ -2421,15 +2520,525 @@ const recIqBtn = document.getElementById("rec-iq") as HTMLButtonElement;
 const recIqStatus = document.getElementById("rec-iq-status")!;
 const recList = document.getElementById("rec-list")!;
 let iqRecording = false;
+if (captureDraft) captureReviewStatus.textContent = "Recovered an interrupted capture draft. Stop the active IQ recording to save the review; image rows from before reload cannot be recovered.";
+
+const recordingLockedControls = [
+  "#mode-tabs", "#freq-directory", "#bookmarks", "#overlay", "#freq", "#rate",
+  "#sstv-freq", "#replay-latest", "#hf-mode", "#upconv-mhz", "#block-prev", "#block-next",
+].join(", ");
+const reviewLockedControls = [
+  "#gain", "#gain-auto", "#demod", "#bw", "#sstv-decode", "#sstv-clear",
+  "#ppm", "#tuner-bw", "#rtl-agc", "#bias-tee",
+].join(", ");
+
+for (const eventName of ["pointerdown", "click", "keydown", "wheel", "input", "change"]) {
+  document.addEventListener(eventName, (event) => {
+    if ((!iqRecording && !captureDraft) || !(event.target instanceof Element)) return;
+    if (event instanceof KeyboardEvent && event.key === "Tab") return;
+    const locked = event.target.closest(recordingLockedControls)
+      || (captureDraft && event.target.closest(reviewLockedControls));
+    if (!locked) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (captureDraft) {
+      captureReviewStatus.textContent = "Stop & save the review before changing reception settings or mode.";
+    } else {
+      recIqStatus.textContent = "Stop IQ recording before changing frequency, sample rate, or mode.";
+    }
+  }, { capture: true, passive: false });
+}
+
+function currentCaptureMetadata(): CaptureMetadata {
+  const demod = currentMode === "sstv" ? "nfm" : demodSel.value as CaptureMetadata["demod"];
+  return {
+    center_freq_hz: Math.round(viewCenter),
+    tuned_freq_hz: Math.round(viewTuned),
+    sample_rate_sps: Math.round(viewRate),
+    bandwidth_hz: Math.max(1, Math.round(currentMode === "sstv" ? sstvBandwidthHz : parseFloat(bwInput.value) * 1_000)),
+    demod,
+    gain_db: gainAuto.checked ? "auto" : desiredGainDb,
+    sstv_mode: null,
+  };
+}
+
+function syncCaptureAction(): void {
+  const canCapture = currentMode === "sstv" || (currentMode === "radio" && sstvDecode.checked);
+  cbSession.hidden = !canCapture && !pendingCapturePayload;
+  captureReviewButton.textContent = pendingCapturePayload
+    ? "Retry review save"
+    : captureDraft ? "Stop & save review" : "Capture review";
+  captureReviewButton.disabled = captureActionPending
+    || (!pendingCapturePayload && !captureDraft && (!canCapture || iqRecording));
+  recIqBtn.disabled = captureActionPending || Boolean(captureDraft);
+}
+
+async function savePendingCapture(): Promise<void> {
+  if (!pendingCapturePayload || captureActionPending) return;
+  captureActionPending = true;
+  syncCaptureAction();
+  captureReviewStatus.classList.remove("err");
+  captureReviewStatus.textContent = "Saving reception review…";
+  try {
+    const response = await fetch(`${BASE}api/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pendingCapturePayload),
+    });
+    if (!response.ok) throw new Error(`server returned ${response.status}`);
+    const result = await response.json();
+    pendingCapturePayload = null;
+    captureReviewStatus.textContent = `Review saved for ${result.session.recording_name}`;
+    await refreshRecordings();
+    await renderSessionReviews();
+  } catch (err) {
+    captureReviewStatus.classList.add("err");
+    captureReviewStatus.textContent = `Review save failed. IQ is saved. Tap Retry review save. ${(err as Error).message}`;
+  }
+  captureActionPending = false;
+  syncCaptureAction();
+}
+
+captureReviewButton.addEventListener("click", async () => {
+  if (pendingCapturePayload) {
+    await savePendingCapture();
+    return;
+  }
+  if (captureActionPending) return;
+  if (captureDraft) {
+    captureActionPending = true;
+    captureReviewStatus.textContent = "Stopping IQ capture…";
+    syncCaptureAction();
+    sock.send({ cmd: "record", action: "stop" });
+    return;
+  }
+  if (iqRecording) {
+    captureReviewStatus.textContent = "Stop the current IQ recording before starting a review.";
+    return;
+  }
+  captureHasImageRows = false;
+  captureDraft = createCaptureDraft(currentCaptureMetadata(), new Date(), performance.now());
+  persistCaptureDraft();
+  captureActionPending = true;
+  captureReviewStatus.textContent = "Starting IQ capture and Doppler trace…";
+  syncCaptureAction();
+  sock.send({ cmd: "record", action: "start" });
+});
+
+const receptionPresetsKey = "cascade-sdr.sstv-presets.v1";
+const presetList = document.getElementById("sstv-preset-list") as HTMLSelectElement;
+const presetSave = document.getElementById("sstv-preset-save") as HTMLButtonElement;
+const presetLoad = document.getElementById("sstv-preset-load") as HTMLButtonElement;
+type ReceptionPreset = { name: string; frequency_hz: number; gain_db: number | "auto"; bandwidth_hz: number };
+function readReceptionPresets(): ReceptionPreset[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(receptionPresetsKey) || "[]");
+    return Array.isArray(value) ? value.filter((item): item is ReceptionPreset =>
+      item && typeof item.name === "string" && Number.isFinite(item.frequency_hz)
+      && Number.isFinite(item.bandwidth_hz) && (item.gain_db === "auto" || Number.isFinite(item.gain_db))) : [];
+  } catch { return []; }
+}
+function renderReceptionPresets(): void {
+  presetList.replaceChildren(...readReceptionPresets().map((preset, index) => {
+    const option = document.createElement("option");
+    option.value = String(index);
+    option.textContent = preset.name;
+    return option;
+  }));
+}
+presetSave.addEventListener("click", () => {
+  const presets = readReceptionPresets();
+  const frequency_hz = Math.round(viewTuned);
+  const name = `${(frequency_hz / 1e6).toFixed(4)} MHz`;
+  presets.push({ name, frequency_hz, gain_db: gainAuto.checked ? "auto" : desiredGainDb, bandwidth_hz: sstvBandwidthHz });
+  localStorage.setItem(receptionPresetsKey, JSON.stringify(presets));
+  renderReceptionPresets();
+  presetList.value = String(presets.length - 1);
+});
+presetLoad.addEventListener("click", () => {
+  const preset = readReceptionPresets()[Number(presetList.value)];
+  if (!preset) return;
+  sstvBandwidthHz = preset.bandwidth_hz;
+  if (preset.gain_db === "auto") gainAuto.checked = true;
+  else {
+    gainAuto.checked = false;
+    desiredGainDb = preset.gain_db;
+    const index = gainSteps.indexOf(preset.gain_db);
+    if (index >= 0) gainSlider.value = String(index);
+  }
+  gainAuto.dispatchEvent(new Event("change", { bubbles: true }));
+  tuneSstvAt(preset.frequency_hz);
+});
+renderReceptionPresets();
+
+const gamepadButtons = new Map<number, boolean[]>();
+let gamepadTuneAt = 0;
+let deckOverlay: HTMLDialogElement | null = null;
+let deckOverlayValues: HTMLButtonElement[] = [];
+let deckOverlayFocus = 0;
+let deckNumberTarget: HTMLInputElement | null = null;
+let deckNumberDraft = "";
+let deckNumberOriginal = "";
+let deckSelectTarget: HTMLSelectElement | null = null;
+let gamepadNavAt = 0;
+let deckNativeConnected = false;
+let deckNativeDirections = new Set<string>();
+const deckFocusDirections = new Map<string, { x: number; y: number }>([
+  ["ArrowUp", { x: 0, y: -1 }],
+  ["ArrowDown", { x: 0, y: 1 }],
+  ["ArrowLeft", { x: -1, y: 0 }],
+  ["ArrowRight", { x: 1, y: 0 }],
+  ["KeyW", { x: 0, y: -1 }],
+  ["KeyS", { x: 0, y: 1 }],
+  ["KeyA", { x: -1, y: 0 }],
+  ["KeyD", { x: 1, y: 0 }],
+]);
+function handleDeckShortcut(code: string): void {
+  if (code === "ArrowLeft" || code === "ArrowRight") {
+    if (currentMode !== "sstv" || captureDraft) return;
+    const direction = code === "ArrowLeft" ? -1 : 1;
+    const step = Math.max(1, Number(stepSel.value) || 1000);
+    tuneSstvAt(Math.round(viewTuned / step + direction) * step);
+  } else if (code === "KeyA") sstvDecode.click();
+  else if (code === "KeyX") captureReviewButton.click();
+  else if (code === "KeyY") replayLatestButton.click();
+}
+function handleDeckBack(): void {
+  if (deckOverlay?.open) { closeDeckOverlay(); return; }
+  const openDetails = document.querySelectorAll<HTMLDetailsElement>("details[open]");
+  const lastDetails = openDetails[openDetails.length - 1];
+  const summary = lastDetails?.querySelector("summary");
+  if (lastDetails && summary) { lastDetails.open = false; summary.focus(); }
+  else if (appEl.classList.contains("nav-open")) closeNav();
+  else if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) document.activeElement.blur();
+}
+function handleDeckButton(button: number): void {
+  if (button === 0) {
+    if (deckOverlay?.open) deckOverlayValues[deckOverlayFocus]?.click();
+    else if (document.activeElement instanceof HTMLInputElement && document.activeElement.type === "number") openDeckNumberPad(document.activeElement);
+    else if (document.activeElement instanceof HTMLSelectElement) openDeckSelect(document.activeElement);
+    else if (document.activeElement instanceof HTMLElement) document.activeElement.click();
+  } else if (button === 1) handleDeckBack();
+  else if (button === 2) handleDeckShortcut("KeyX");
+  else if (button === 3) handleDeckShortcut("KeyY");
+}
+function handleNativeDeckController(message: { connected?: boolean; button?: number; directions?: string[] }): void {
+  const connected = typeof message.connected === "boolean"
+    ? message.connected
+    : typeof message.button === "number" || Array.isArray(message.directions)
+      ? true
+      : deckNativeConnected;
+  if (connected !== deckNativeConnected) {
+    deckNativeConnected = connected;
+    const status = document.getElementById("deck-controller-status");
+    if (status) status.textContent = deckNativeConnected ? "Controller connected" : "Controller disconnected";
+  }
+  if (typeof message.button === "number") handleDeckButton(message.button);
+  if (Array.isArray(message.directions)) deckNativeDirections = new Set(message.directions);
+}
+function ensureDeckOverlay(): HTMLDialogElement {
+  if (deckOverlay) return deckOverlay;
+  const dialog = document.createElement("dialog");
+  dialog.className = "deck-input-dialog";
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", "deck-input-title");
+  dialog.innerHTML = '<div class="deck-input-panel"><h2 id="deck-input-title"></h2><output class="deck-input-value"></output><div class="deck-input-grid"></div><div class="deck-input-actions"></div></div>';
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeDeckOverlay(); });
+  dialog.addEventListener("click", (event) => { if (event.target === dialog) closeDeckOverlay(); });
+  document.body.append(dialog);
+  deckOverlay = dialog;
+  return dialog;
+}
+function closeDeckOverlay(): void {
+  if (deckOverlay?.open) deckOverlay.close();
+  deckOverlayValues = [];
+  deckNumberTarget = null;
+  deckSelectTarget = null;
+}
+function showDeckOverlay(title: string, labels: string[], activate: (label: string) => void, initial = 0): void {
+  const dialog = ensureDeckOverlay();
+  dialog.querySelector("h2")!.textContent = title;
+  const grid = dialog.querySelector<HTMLElement>(".deck-input-grid")!;
+  const actions = dialog.querySelector<HTMLElement>(".deck-input-actions")!;
+  grid.replaceChildren();
+  actions.replaceChildren();
+  deckOverlayValues = [];
+  labels.forEach((label) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => activate(label));
+    grid.append(button);
+    deckOverlayValues.push(button);
+  });
+  deckOverlayFocus = Math.max(0, Math.min(initial, deckOverlayValues.length - 1));
+  if (!dialog.open) dialog.showModal();
+  deckOverlayValues[deckOverlayFocus]?.focus();
+}
+function updateDeckNumberDisplay(): void {
+  const output = deckOverlay?.querySelector<HTMLOutputElement>(".deck-input-value");
+  if (output) output.value = deckNumberDraft || "0";
+}
+function openDeckNumberPad(input: HTMLInputElement): void {
+  ensureDeckOverlay().classList.remove("deck-select-list");
+  deckNumberTarget = input;
+  deckNumberOriginal = input.value;
+  deckNumberDraft = input.value;
+  const numeric = ["7", "8", "9", "4", "5", "6", "1", "2", "3", "−", "0", ".", "Clear", "⌫"];
+  showDeckOverlay(input.labels?.[0]?.textContent?.trim() || input.title || "Enter a number", numeric, (key) => {
+    if (!deckNumberTarget) return;
+    if (key === "Clear") deckNumberDraft = "";
+    else if (key === "⌫") deckNumberDraft = deckNumberDraft.slice(0, -1);
+    else if (key === ".") { if (!deckNumberDraft.includes(".")) deckNumberDraft += deckNumberDraft ? "." : "0."; }
+    else if (key === "−") { deckNumberDraft = deckNumberDraft.startsWith("-") ? deckNumberDraft.slice(1) : `-${deckNumberDraft}`; }
+    else if (/^\d$/.test(key)) deckNumberDraft += key;
+    updateDeckNumberDisplay();
+  });
+  const actions = deckOverlay!.querySelector<HTMLElement>(".deck-input-actions")!;
+  const addAction = (label: string, fn: () => void) => { const button = document.createElement("button"); button.type = "button"; button.textContent = label; button.addEventListener("click", fn); actions.append(button); };
+  addAction("Cancel", () => { if (deckNumberTarget) deckNumberTarget.value = deckNumberOriginal; closeDeckOverlay(); input.focus(); });
+  addAction("Done", () => {
+    if (!deckNumberTarget) return;
+    const target = deckNumberTarget;
+    const value = Number(deckNumberDraft);
+    if (!Number.isFinite(value) || deckNumberDraft === "") return;
+    const min = target.min === "" ? -Infinity : Number(target.min);
+    const max = target.max === "" ? Infinity : Number(target.max);
+    target.value = String(Math.min(max, Math.max(min, value)));
+    target.dispatchEvent(new Event("input", { bubbles: true }));
+    target.dispatchEvent(new Event("change", { bubbles: true }));
+    closeDeckOverlay();
+    target.focus();
+  });
+  updateDeckNumberDisplay();
+  deckOverlayValues.push(...Array.from(actions.querySelectorAll("button")));
+}
+function openDeckSelect(select: HTMLSelectElement): void {
+  ensureDeckOverlay().classList.add("deck-select-list");
+  deckSelectTarget = select;
+  const options = Array.from(select.options).filter((option) => !option.disabled);
+  showDeckOverlay(select.labels?.[0]?.textContent?.trim() || "Choose an option", options.map((option) => option.textContent || option.value), (label) => {
+    if (!deckSelectTarget) return;
+    const option = options.find((candidate) => (candidate.textContent || candidate.value) === label);
+    if (option) {
+      deckSelectTarget.value = option.value;
+      deckSelectTarget.dispatchEvent(new Event("input", { bubbles: true }));
+      deckSelectTarget.dispatchEvent(new Event("change", { bubbles: true }));
+      const target = deckSelectTarget;
+      closeDeckOverlay();
+      target.focus();
+    }
+  }, Math.max(0, options.findIndex((option) => option.value === select.value)));
+}
+function moveDeckOverlay(dx: number, dy: number): void {
+  const dialog = deckOverlay;
+  if (!dialog?.open || !deckOverlayValues.length) return;
+  const cols = deckNumberTarget ? 3 : 1;
+  let next = deckOverlayFocus;
+  if (dx) next += dx;
+  if (dy) next += dy * cols;
+  next = Math.max(0, Math.min(deckOverlayValues.length - 1, next));
+  if (next !== deckOverlayFocus) { deckOverlayFocus = next; deckOverlayValues[next].focus(); }
+}
+function deckCandidates(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])')).filter((element) => {
+    if (element.closest("dialog") && !element.closest("dialog")!.matches(":modal")) return false;
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+  });
+}
+function moveDeckFocus(dx: number, dy: number): void {
+  const candidates = deckCandidates();
+  const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (active instanceof HTMLInputElement && active.type === "range") {
+    const direction = dx || dy;
+    if (direction) { active.value = String(Number(active.value) + direction * Number(active.step || 1)); active.dispatchEvent(new Event("input", { bubbles: true })); active.dispatchEvent(new Event("change", { bubbles: true })); }
+    return;
+  }
+  let next = active && candidates.includes(active) ? null : candidates[0] ?? null;
+  if (active && candidates.includes(active)) {
+    const origin = active.getBoundingClientRect();
+    const ox = origin.left + origin.width / 2, oy = origin.top + origin.height / 2;
+    let scoreBest = Infinity;
+    for (const candidate of candidates) {
+      if (candidate === active) continue;
+      const rect = candidate.getBoundingClientRect();
+      const x = rect.left + rect.width / 2 - ox, y = rect.top + rect.height / 2 - oy;
+      const primary = x * dx + y * dy;
+      if (primary <= 0) continue;
+      const score = primary + Math.abs(x * dy - y * dx) * 1.5;
+      if (score < scoreBest) { scoreBest = score; next = candidate; }
+    }
+  }
+  next?.focus();
+}
+document.addEventListener("keydown", (event) => {
+  if (launchProfile.kind === "steam-deck-iss") {
+    if (event.repeat) return;
+    if (deckOverlay?.open && (event.code === "Escape" || event.code === "KeyE")) { event.preventDefault(); closeDeckOverlay(); return; }
+    const target = event.target;
+    if (target instanceof HTMLSelectElement) {
+      if (event.code === "Space" || event.code === "Enter") {
+        event.preventDefault();
+        openDeckSelect(target);
+      } else if (event.code === "KeyE" || event.code === "Escape") {
+        target.blur();
+        event.preventDefault();
+      }
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.type === "number" && (event.code === "Space" || event.code === "Enter")) {
+      event.preventDefault();
+      openDeckNumberPad(target);
+      return;
+    }
+    if (target instanceof HTMLInputElement && target.type === "number" && ["KeyE", "KeyR", "KeyF"].includes(event.code)) {
+      event.preventDefault();
+      return;
+    }
+    if (
+      target instanceof HTMLTextAreaElement
+      || target instanceof HTMLElement && target.isContentEditable
+      || target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset"].includes(target.type)
+    ) return;
+
+    if (event.code === "KeyR") {
+      event.preventDefault();
+      captureReviewButton.click();
+      return;
+    }
+    if (event.code === "KeyF") {
+      event.preventDefault();
+      replayLatestButton.click();
+      return;
+    }
+    if (event.code === "KeyE" || event.code === "Escape") {
+      const openDetails = document.querySelectorAll<HTMLDetailsElement>("details[open]");
+      const lastDetails = openDetails[openDetails.length - 1];
+      const summary = lastDetails?.querySelector("summary");
+      if (lastDetails && summary) {
+        lastDetails.open = false;
+        summary.focus();
+        event.preventDefault();
+      } else if (appEl.classList.contains("nav-open")) {
+        closeNav();
+        event.preventDefault();
+      } else if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+        document.activeElement.blur();
+        event.preventDefault();
+      }
+      return;
+    }
+
+    const direction = deckFocusDirections.get(event.code);
+    if (!direction) return;
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>(
+      'a[href], button:not(:disabled), input:not(:disabled):not([type="hidden"]), select:not(:disabled), textarea:not(:disabled), summary, [tabindex]:not([tabindex="-1"])',
+    )).filter((element) => {
+      const rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility === "visible";
+    });
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    let next = active && candidates.includes(active) ? null : candidates[0] ?? null;
+    if (active && candidates.includes(active)) {
+      const origin = active.getBoundingClientRect();
+      const originX = origin.left + origin.width / 2;
+      const originY = origin.top + origin.height / 2;
+      let bestScore = Number.POSITIVE_INFINITY;
+      for (const candidate of candidates) {
+        if (candidate === active) continue;
+        const rect = candidate.getBoundingClientRect();
+        const dx = rect.left + rect.width / 2 - originX;
+        const dy = rect.top + rect.height / 2 - originY;
+        const primary = dx * direction.x + dy * direction.y;
+        if (primary <= 0) continue;
+        const cross = Math.abs(dx * direction.y - dy * direction.x);
+        const score = primary + cross * 1.5;
+        if (score < bestScore) {
+          bestScore = score;
+          next = candidate;
+        }
+      }
+    }
+    if (next) {
+      event.preventDefault();
+      next.focus();
+    }
+    return;
+  }
+
+  if (event.repeat || event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
+  if (["ArrowLeft", "ArrowRight", "KeyA", "KeyX", "KeyY"].includes(event.code)) {
+    event.preventDefault();
+    handleDeckShortcut(event.code);
+  }
+});
+window.addEventListener("gamepadconnected", () => {
+  captureReviewStatus.textContent = "Controller connected. D-pad navigates, A selects, B backs out, X captures, Y replays.";
+  const status = document.getElementById("deck-controller-status");
+  if (status && !deckNativeConnected) status.textContent = "Controller connected";
+});
+window.addEventListener("gamepaddisconnected", () => {
+  const status = document.getElementById("deck-controller-status");
+  if (status && !deckNativeConnected) status.textContent = "Controller disconnected";
+});
+function pollGamepad(): void {
+  const pad = navigator.getGamepads?.().find((item) => item !== null);
+  if (pad && !deckNativeConnected) {
+    const previous = gamepadButtons.get(pad.index) || [];
+    const pressed = (index: number) => Boolean(pad.buttons[index]?.pressed);
+    const edge = (index: number) => pressed(index) && !previous[index];
+    const now = performance.now();
+    if (edge(0)) handleDeckButton(0);
+    if (edge(1)) handleDeckButton(1);
+    if (edge(2)) handleDeckButton(2);
+    if (edge(3)) handleDeckButton(3);
+    const dx = pressed(14) ? -1 : pressed(15) ? 1 : Math.abs(pad.axes[0] || 0) > 0.65 ? Math.sign(pad.axes[0]) : 0;
+    const dy = pressed(12) ? -1 : pressed(13) ? 1 : Math.abs(pad.axes[1] || 0) > 0.65 ? Math.sign(pad.axes[1]) : 0;
+    if ((dx || dy) && now >= gamepadNavAt) {
+      if (deckOverlay?.open) moveDeckOverlay(dx, dy);
+      else moveDeckFocus(dx, dy);
+      gamepadNavAt = now + 160;
+    }
+    const tuneDirection = pressed(14) || pad.axes[0] < -0.7 ? -1 : pressed(15) || pad.axes[0] > 0.7 ? 1 : 0;
+    if (!dx && !dy && tuneDirection && now >= gamepadTuneAt && currentMode === "sstv" && !captureDraft) {
+      handleDeckShortcut(tuneDirection < 0 ? "ArrowLeft" : "ArrowRight");
+      gamepadTuneAt = now + 250;
+    }
+    gamepadButtons.set(pad.index, pad.buttons.map((button) => button.pressed));
+  }
+  const now = performance.now();
+  const dx = deckNativeDirections.has("left") ? -1 : deckNativeDirections.has("right") ? 1 : 0;
+  const dy = deckNativeDirections.has("up") ? -1 : deckNativeDirections.has("down") ? 1 : 0;
+  if (deckNativeConnected && (dx || dy) && now >= gamepadNavAt) {
+    if (deckOverlay?.open) moveDeckOverlay(dx, dy);
+    else moveDeckFocus(dx, dy);
+    gamepadNavAt = now + 160;
+  }
+  requestAnimationFrame(pollGamepad);
+}
+requestAnimationFrame(pollGamepad);
 
 recIqBtn.addEventListener("click", () => {
+  if (captureActionPending) return;
+  if (captureDraft) {
+    captureActionPending = true;
+    syncCaptureAction();
+    sock.send({ cmd: "record", action: "stop" });
+    return;
+  }
   sock.send({ cmd: "record", action: iqRecording ? "stop" : "start" });
 });
 
 async function refreshRecordings(): Promise<void> {
   try {
-    const d = await (await fetch(`${BASE}api/recordings`)).json();
+    const response = await fetch(`${BASE}api/recordings`);
+    const d = await response.json();
     const list: any[] = d.recordings || [];
+    if (typeof d.recording === "boolean") {
+      iqRecording = d.recording;
+      recIqBtn.textContent = iqRecording ? "■ Stop IQ recording" : "● Record IQ";
+      syncCaptureAction();
+    }
     recList.innerHTML = list
       .map(
         (it) =>
@@ -2449,9 +3058,172 @@ recList.addEventListener("click", async (e) => {
   if (!btn) return;
   await fetch(`${BASE}api/recordings/${btn.dataset.name}`, { method: "DELETE" });
   refreshRecordings();
+  renderSessionReviews();
 });
 
 refreshRecordings();
+
+type ReceptionSessionSummary = {
+  id: string;
+  recording_name: string;
+  recording_size_bytes: number;
+  started_at: string;
+  ended_at: string;
+  center_freq_hz: number;
+  tuned_freq_hz: number;
+  sample_rate_sps: number;
+  bandwidth_hz: number;
+  demod: string;
+  gain_db: number | "auto" | null;
+  sstv_mode: string | null;
+  dropped_blocks: number;
+  lost_pct: number;
+  image_name: string | null;
+  doppler_samples: { elapsed_s: number; offset_hz: number | null; locked: boolean }[];
+};
+
+async function openReplay(recordingName: string, session?: ReceptionSessionSummary): Promise<void> {
+  await audio.init();
+  if (session) sstvDecode.checked = true;
+  sock.send({ cmd: "set_mode", mode: "replay" });
+  sock.send({
+    cmd: "config",
+    params: {
+      file: recordingName,
+      playing: true,
+      ...(session ? {
+        sstv: true,
+        demod: session.demod,
+        tuned_freq: session.tuned_freq_hz,
+        bandwidth: session.bandwidth_hz,
+      } : {}),
+    },
+  });
+}
+
+function makeSessionCard(session: ReceptionSessionSummary): HTMLElement {
+  const card = document.createElement("article");
+  card.className = "session-card";
+  const title = document.createElement("strong");
+  title.textContent = `${(session.tuned_freq_hz / 1e6).toFixed(4)} MHz · ${session.sstv_mode || "SSTV"}`;
+  const duration = Math.max(0, (Date.parse(session.ended_at) - Date.parse(session.started_at)) / 1_000);
+  const summary = document.createElement("p");
+  summary.className = "muted";
+  summary.textContent = `${new Date(session.started_at).toLocaleString()} · ${Math.floor(duration / 60)}m ${Math.round(duration % 60)}s`;
+  card.append(title, summary);
+
+  const locked = session.doppler_samples.filter(
+    (sample) => sample.locked && typeof sample.offset_hz === "number",
+  );
+  const tracking = document.createElement("p");
+  tracking.className = "session-tracking";
+  if (locked.length) {
+    const offsets = locked.map((sample) => sample.offset_hz as number);
+    const min = Math.min(...offsets);
+    const max = Math.max(...offsets);
+    tracking.textContent = `${locked.length} locked samples · measured carrier offset ${min.toFixed(0)} to ${max.toFixed(0)} Hz`;
+    if (locked.length) {
+      const width = 240;
+      const height = 64;
+      const span = Math.max(1, max - min);
+      const timeSpan = Math.max(1, duration);
+      const graph = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      graph.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      graph.setAttribute("role", "img");
+      graph.setAttribute("aria-label", "Measured carrier-offset samples over capture time");
+      graph.classList.add("session-trace");
+      for (const sample of locked) {
+        const point = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        const x = 4 + (Math.min(timeSpan, sample.elapsed_s) / timeSpan) * (width - 8);
+        const y = height - 4 - (((sample.offset_hz as number) - min) / span) * (height - 8);
+        point.setAttribute("cx", x.toFixed(1));
+        point.setAttribute("cy", y.toFixed(1));
+        point.setAttribute("r", "2.5");
+        graph.append(point);
+      }
+      card.append(graph);
+    }
+  } else {
+    tracking.textContent = "No carrier lock samples during capture.";
+  }
+  card.append(tracking);
+
+  const details = document.createElement("details");
+  const detailsLabel = document.createElement("summary");
+  detailsLabel.textContent = "Reception details";
+  const detailText = document.createElement("p");
+  const gain = session.gain_db === "auto" || session.gain_db === null ? String(session.gain_db) : `${session.gain_db} dB`;
+  detailText.textContent = `Center ${(session.center_freq_hz / 1e6).toFixed(4)} MHz · ${session.sample_rate_sps.toLocaleString()} samples/s · ${session.bandwidth_hz.toLocaleString()} Hz · ${session.demod.toUpperCase()} · gain ${gain} · ${session.dropped_blocks} dropped blocks (${session.lost_pct}%)`;
+  details.append(detailsLabel, detailText);
+  card.append(details);
+
+  const actions = document.createElement("div");
+  actions.className = "session-actions";
+  const replay = document.createElement("button");
+  replay.type = "button";
+  replay.textContent = "Replay IQ";
+  replay.addEventListener("click", () => { void openReplay(session.recording_name, session); });
+  actions.append(replay);
+  for (const [name, label] of [
+    [session.recording_name, "Download IQ"],
+    [`${session.id}.session.json`, "Download metadata"],
+    ...(session.image_name ? [[session.image_name, "Open decoded image"]] : []),
+  ] as [string, string][]) {
+    const link = document.createElement("a");
+    link.href = `${BASE}recordings/${encodeURIComponent(name)}`;
+    link.textContent = label;
+    if (name === session.image_name) link.target = "_blank";
+    actions.append(link);
+  }
+  card.append(actions);
+
+  if (session.image_name) {
+    const image = document.createElement("img");
+    image.className = "session-image";
+    image.src = `${BASE}recordings/${encodeURIComponent(session.image_name)}`;
+    image.alt = `Decoded ${session.sstv_mode || "SSTV"} image`;
+    card.append(image);
+  }
+  return card;
+}
+
+async function renderSessionReviews(): Promise<void> {
+  try {
+    const response = await fetch(`${BASE}api/sessions`);
+    if (!response.ok) return;
+    const data = await response.json();
+    const sessions: ReceptionSessionSummary[] = data.sessions || [];
+    sessionReviewList.replaceChildren();
+    if (!sessions.length) {
+      const empty = document.createElement("p");
+      empty.className = "bm-empty";
+      empty.textContent = "No reception reviews saved yet.";
+      sessionReviewList.append(empty);
+      return;
+    }
+    for (const session of sessions) sessionReviewList.append(makeSessionCard(session));
+  } catch {
+  }
+}
+
+replayLatestButton.addEventListener("click", async () => {
+  try {
+    const sessionResponse = await fetch(`${BASE}api/sessions`);
+    const sessions: ReceptionSessionSummary[] = (await sessionResponse.json()).sessions || [];
+    if (sessions.length) {
+      await openReplay(sessions[0].recording_name, sessions[0]);
+      return;
+    }
+    const recordingResponse = await fetch(`${BASE}api/recordings`);
+    const recordings = (await recordingResponse.json()).recordings || [];
+    if (recordings.length) await openReplay(recordings[0].name);
+    else captureReviewStatus.textContent = "No IQ recordings are available yet.";
+  } catch {
+    captureReviewStatus.textContent = "Could not load saved recordings.";
+  }
+});
+
+renderSessionReviews();
 
 // --- Replay (play a saved .cu8 back through the spectrum view) ------------
 async function renderReplayList(): Promise<void> {

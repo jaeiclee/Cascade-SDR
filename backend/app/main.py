@@ -13,12 +13,19 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from fastapi import HTTPException
 
+from app.capture_sessions import (
+    CaptureSessionConflict,
+    CaptureSessionError,
+    ReceptionSessionRequest,
+    list_sessions,
+    save_session,
+)
 from app.device import RECORDINGS_DIR, DeviceManager
 from app.hub import Hub
 from app.modes.adsb import AdsbMode
@@ -82,6 +89,24 @@ async def api_modes() -> dict:
     return {"modes": list(MODE_REGISTRY.keys())}
 
 
+@app.post("/api/deck-controller")
+async def deck_controller_event(request: Request) -> dict:
+    payload = await request.json()
+    message: dict = {"type": "deck_controller"}
+    if isinstance(payload.get("connected"), bool):
+        message["connected"] = payload["connected"]
+    if isinstance(payload.get("button"), int) and payload["button"] in range(4):
+        message["button"] = payload["button"]
+    if isinstance(payload.get("directions"), list):
+        allowed = {"up", "down", "left", "right"}
+        message["directions"] = [
+            direction for direction in payload["directions"]
+            if isinstance(direction, str) and direction in allowed
+        ]
+    await hub.broadcast_json(message)
+    return {"ok": True}
+
+
 @app.get("/api/recordings")
 async def api_recordings() -> dict:
     RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,6 +118,21 @@ async def api_recordings() -> dict:
     return {"recordings": items, "recording": manager.recording}
 
 
+@app.get("/api/sessions")
+async def api_sessions() -> dict:
+    return {"sessions": list_sessions(RECORDINGS_DIR)}
+
+
+@app.post("/api/sessions")
+async def create_session(request: ReceptionSessionRequest) -> dict:
+    try:
+        return {"session": save_session(RECORDINGS_DIR, request)}
+    except CaptureSessionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CaptureSessionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.delete("/api/recordings/{name}")
 async def delete_recording(name: str) -> dict:
     # Only a recording the listing above shows can go, found by name among
@@ -102,6 +142,8 @@ async def delete_recording(name: str) -> dict:
     if target is None:
         raise HTTPException(status_code=400, detail="bad name")
     target.unlink(missing_ok=True)
+    (RECORDINGS_DIR / f"{target.stem}.session.json").unlink(missing_ok=True)
+    (RECORDINGS_DIR / f"{target.stem}.sstv.png").unlink(missing_ok=True)
     return {"ok": True}
 
 
